@@ -1,3 +1,14 @@
+//! Core CRDT data structures for the collaborative editor.
+//!
+//! This crate provides the foundational conflict-free replicated data types:
+//! - [`HLC`]: Hybrid Logical Clock for globally unique, causally ordered timestamps
+//! - [`LWWRegister`]: Last-Writer-Wins register for individual values
+//! - [`ORMap`]: Observed-Remove Map with add-wins semantics
+//! - [`Scene`]: Collaborative scene graph composing the above primitives
+//!
+//! All CRDT types implement the [`CrdtMerge`] trait, guaranteeing
+//! commutativity, associativity, and idempotence.
+
 pub mod clock;
 pub mod lww_register;
 pub mod merge;

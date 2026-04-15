@@ -1,3 +1,9 @@
+//! Last-Writer-Wins Register (LWWRegister) CRDT.
+//!
+//! A register that resolves concurrent writes by keeping the value
+//! with the highest HLC timestamp. Provides strong eventual consistency
+//! with deterministic conflict resolution.
+
 use serde::{Deserialize, Serialize};
 
 use crate::clock::HLC;

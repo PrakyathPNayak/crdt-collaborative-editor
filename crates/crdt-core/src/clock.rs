@@ -1,3 +1,9 @@
+//! Hybrid Logical Clock (HLC) for distributed timestamp generation.
+//!
+//! Combines physical wall-clock time with a logical counter and replica ID
+//! to produce globally unique, monotonically increasing timestamps that
+//! respect causality across distributed replicas.
+
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,12 +34,18 @@ impl PartialOrd for HLC {
     }
 }
 
+/// Returns the current wall time in milliseconds since epoch.
+/// If the system clock has gone backwards, returns 0 rather than panicking.
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 impl HLC {
     pub fn new(replica_id: ReplicaId) -> Self {
-        let wall_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time went backwards")
-            .as_millis() as u64;
+        let wall_time = now_millis();
         Self {
             wall_time,
             counter: 0,
@@ -52,10 +64,7 @@ impl HLC {
 
     /// Advance the local clock by incrementing the counter.
     pub fn tick(&mut self) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time went backwards")
-            .as_millis() as u64;
+        let now = now_millis();
 
         if now > self.wall_time {
             self.wall_time = now;
@@ -67,10 +76,7 @@ impl HLC {
 
     /// Merge with a remote HLC, ensuring the local clock advances past both.
     pub fn update(&mut self, remote: &HLC) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time went backwards")
-            .as_millis() as u64;
+        let now = now_millis();
 
         if now > self.wall_time && now > remote.wall_time {
             self.wall_time = now;

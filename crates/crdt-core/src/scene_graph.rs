@@ -1,3 +1,9 @@
+//! Collaborative scene graph built on CRDT primitives.
+//!
+//! The scene is an [`ORMap`] of entities, where each entity is composed of
+//! CRDT-backed component groups (Transform, Physics, Visual, Meta).
+//! Every field uses a [`LWWRegister`] for independent conflict resolution.
+
 use serde::{Deserialize, Serialize};
 
 use crate::clock::HLC;

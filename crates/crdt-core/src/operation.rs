@@ -1,3 +1,8 @@
+//! Operation types for the collaborative scene graph protocol.
+//!
+//! Defines the vocabulary of changes that can be applied to the scene:
+//! adding/removing entities and updating individual component fields.
+
 use serde::{Deserialize, Serialize};
 
 use crate::clock::HLC;

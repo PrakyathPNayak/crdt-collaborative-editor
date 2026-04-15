@@ -1,3 +1,8 @@
+//! MessagePack binary codec for protocol messages.
+//!
+//! Uses `rmp-serde` for compact, efficient serialization suitable
+//! for real-time WebSocket communication.
+
 use crate::message::Message;
 
 /// Errors that can occur during encoding/decoding.

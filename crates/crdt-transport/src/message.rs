@@ -1,3 +1,10 @@
+//! Message types for the CRDT collaboration protocol.
+//!
+//! Defines four message variants covering state synchronization
+//! ([`Message::SyncRequest`], [`Message::SyncResponse`]),
+//! real-time operation broadcast ([`Message::OpBroadcast`]),
+//! and presence awareness ([`Message::Presence`]).
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 

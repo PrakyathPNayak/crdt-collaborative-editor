@@ -1,3 +1,9 @@
+//! Observed-Remove Map (ORMap) CRDT with add-wins semantics.
+//!
+//! Each entry tracks independent add and remove clocks. When concurrent
+//! add and remove operations conflict, the add wins. Values must implement
+//! [`CrdtMerge`] for recursive merging of nested CRDT state.
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -26,6 +32,8 @@ struct ORMapEntry<V> {
 ))]
 pub struct ORMap<K, V> {
     entries: HashMap<K, ORMapEntry<V>>,
+    /// Cached count of visible (non-removed) entries for O(1) len().
+    visible_count: usize,
 }
 
 impl<K, V> Default for ORMap<K, V>
@@ -41,21 +49,27 @@ impl<K, V> ORMap<K, V>
 where
     K: Eq + Hash,
 {
+    /// Creates a new empty ORMap.
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            visible_count: 0,
         }
     }
 
+    /// Insert or update a key-value pair with the given clock.
     pub fn insert(&mut self, key: K, value: V, clock: HLC) {
         match self.entries.get_mut(&key) {
             Some(entry) => {
                 if clock > entry.add_clock {
+                    let was_removed = entry.removed;
                     entry.value = value;
                     entry.add_clock = clock;
-                    // Re-adding after remove: clear removed status if add is newer
                     if entry.removed {
                         entry.removed = false;
+                    }
+                    if was_removed && !entry.removed {
+                        self.visible_count += 1;
                     }
                 }
             }
@@ -69,20 +83,25 @@ where
                         remove_clock: None,
                     },
                 );
+                self.visible_count += 1;
             }
         }
     }
 
+    /// Remove a key if the clock is newer than the entry's add clock.
     pub fn remove(&mut self, key: &K, clock: HLC) {
         if let Some(entry) = self.entries.get_mut(key) {
-            // Only mark removed if the remove clock is newer than the add clock
-            if clock > entry.add_clock {
+            if clock > entry.add_clock && !entry.removed {
                 entry.removed = true;
+                entry.remove_clock = Some(clock);
+                self.visible_count -= 1;
+            } else if clock > entry.add_clock {
                 entry.remove_clock = Some(clock);
             }
         }
     }
 
+    /// Get a reference to the value if the key exists and is visible.
     pub fn get(&self, key: &K) -> Option<&V> {
         self.entries
             .get(key)
@@ -90,10 +109,12 @@ where
             .map(|e| &e.value)
     }
 
+    /// Returns true if the key exists and is visible (not removed).
     pub fn contains_key(&self, key: &K) -> bool {
         self.entries.get(key).is_some_and(|e| !e.removed)
     }
 
+    /// Returns an iterator over visible (key, value) pairs.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.entries
             .iter()
@@ -101,12 +122,14 @@ where
             .map(|(k, e)| (k, &e.value))
     }
 
+    /// Returns the number of visible (non-removed) entries. O(1).
     pub fn len(&self) -> usize {
-        self.entries.values().filter(|e| !e.removed).count()
+        self.visible_count
     }
 
+    /// Returns true if there are no visible entries. O(1).
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.visible_count == 0
     }
 
     /// Get a mutable reference to the value if the key exists and is not removed.
@@ -127,30 +150,38 @@ where
         for (key, other_entry) in &other.entries {
             match self.entries.get_mut(key) {
                 Some(self_entry) => {
-                    // Always merge values via CrdtMerge (commutative by contract)
-                    self_entry.value.merge(&other_entry.value);
+                    let was_removed = self_entry.removed;
 
-                    // Take the max add_clock
-                    if other_entry.add_clock > self_entry.add_clock {
-                        self_entry.add_clock = other_entry.add_clock;
+                    // Determine final clocks first
+                    let max_add = std::cmp::max(self_entry.add_clock, other_entry.add_clock);
+                    let max_remove = match (self_entry.remove_clock, other_entry.remove_clock) {
+                        (Some(a), Some(b)) => Some(std::cmp::max(a, b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    let will_be_removed = max_remove.is_some_and(|rm| rm > max_add);
+
+                    // Only merge values if entry will be visible after merge
+                    if !will_be_removed {
+                        self_entry.value.merge(&other_entry.value);
                     }
 
-                    // Take the max remove_clock
-                    self_entry.remove_clock =
-                        match (self_entry.remove_clock, other_entry.remove_clock) {
-                            (Some(a), Some(b)) => Some(if a > b { a } else { b }),
-                            (Some(a), None) => Some(a),
-                            (None, Some(b)) => Some(b),
-                            (None, None) => None,
-                        };
+                    self_entry.add_clock = max_add;
+                    self_entry.remove_clock = max_remove;
+                    self_entry.removed = will_be_removed;
 
-                    // Add-wins: removed only if remove_clock > add_clock
-                    self_entry.removed = match self_entry.remove_clock {
-                        Some(rm) => rm > self_entry.add_clock,
-                        None => false,
-                    };
+                    // Update visible count
+                    if was_removed && !will_be_removed {
+                        self.visible_count += 1;
+                    } else if !was_removed && will_be_removed {
+                        self.visible_count -= 1;
+                    }
                 }
                 None => {
+                    if !other_entry.removed {
+                        self.visible_count += 1;
+                    }
                     self.entries.insert(key.clone(), other_entry.clone());
                 }
             }
@@ -351,5 +382,119 @@ mod tests {
         let b: ORMap<&str, TestVal> = ORMap::new();
         a.merge(&b);
         assert!(a.is_empty());
+    }
+
+    #[test]
+    fn test_merge_does_not_merge_removed_entry_values() {
+        use crate::lww_register::LWWRegister;
+
+        let clock1 = HLC {
+            wall_time: 100,
+            counter: 0,
+            replica_id: 1,
+        };
+        let clock2 = HLC {
+            wall_time: 100,
+            counter: 0,
+            replica_id: 2,
+        };
+        let remove_clock = HLC {
+            wall_time: 150,
+            counter: 0,
+            replica_id: 2,
+        };
+
+        let mut map_a: ORMap<String, LWWRegister<String>> = ORMap::new();
+        map_a.insert(
+            "key".to_string(),
+            LWWRegister::new("live_value".to_string(), clock1),
+            clock1,
+        );
+
+        let mut map_b: ORMap<String, LWWRegister<String>> = ORMap::new();
+        map_b.insert(
+            "key".to_string(),
+            LWWRegister::new("removed_value".to_string(), clock2),
+            clock2,
+        );
+        map_b.remove(&"key".to_string(), remove_clock);
+
+        // After merge, key should be removed — its value should not contaminate map_a
+        map_a.merge(&map_b);
+        assert!(
+            map_a.get(&"key".to_string()).is_none(),
+            "removed entry should not be visible"
+        );
+    }
+
+    #[test]
+    fn test_merge_three_way() {
+        let mut a = ORMap::new();
+        a.insert("x", TestVal(1), make_hlc(100, 0, 1));
+
+        let mut b = ORMap::new();
+        b.insert("x", TestVal(2), make_hlc(200, 0, 2));
+
+        let mut c = ORMap::new();
+        c.insert("x", TestVal(3), make_hlc(300, 0, 3));
+
+        // (a merge b) merge c
+        let mut ab_c = a.clone();
+        ab_c.merge(&b);
+        ab_c.merge(&c);
+
+        // a merge (b merge c)
+        let mut bc = b.clone();
+        bc.merge(&c);
+        let mut a_bc = a.clone();
+        a_bc.merge(&bc);
+
+        assert_eq!(ab_c, a_bc);
+    }
+
+    #[test]
+    fn test_concurrent_add_remove_different_replicas() {
+        // Replica 1 adds at t=100, replica 2 removes at t=100
+        // Since add_clock(100,0,1) and remove_clock(100,0,2): rm > add => removed
+        // But if replica 2 adds at t=100 and replica 1 removes at t=100:
+        // add_clock(100,0,2) and remove_clock(100,0,1): rm < add => visible (add-wins)
+        let mut a = ORMap::new();
+        a.insert("x", TestVal(10), make_hlc(50, 0, 1));
+
+        let mut b = a.clone();
+        // Replica 2 adds concurrently
+        b.insert("x", TestVal(20), make_hlc(100, 0, 2));
+        // Replica 1 removes concurrently
+        a.remove(&"x", make_hlc(100, 0, 1));
+
+        a.merge(&b);
+        // add_clock = max(50,0,1, 100,0,2) = (100,0,2)
+        // remove_clock = (100,0,1)
+        // (100,0,1) < (100,0,2) => not removed => add wins
+        assert!(a.get(&"x").is_some(), "add-wins on concurrent add/remove");
+    }
+
+    #[test]
+    fn test_single_entry_merge() {
+        let mut a = ORMap::new();
+        a.insert("only", TestVal(42), make_hlc(100, 0, 1));
+
+        let b = a.clone();
+        a.merge(&b);
+        assert_eq!(a.get(&"only"), Some(&TestVal(42)));
+        assert_eq!(a.len(), 1);
+    }
+
+    #[test]
+    fn test_same_key_different_values_merge() {
+        let mut a = ORMap::new();
+        a.insert("k", TestVal(10), make_hlc(100, 0, 1));
+
+        let mut b = ORMap::new();
+        b.insert("k", TestVal(20), make_hlc(100, 0, 2));
+
+        a.merge(&b);
+        // TestVal merge keeps max, and add_clock from replica 2 is higher
+        assert_eq!(a.get(&"k"), Some(&TestVal(20)));
     }
 }

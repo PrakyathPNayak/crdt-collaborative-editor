@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use axum::extract::ws::{self, WebSocket};
@@ -11,9 +12,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
 use tokio::sync::{broadcast, RwLock};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
-use crdt_core::{Entity, Scene, HLC};
+use crdt_core::{ComponentUpdate, Entity, Operation, Scene, HLC};
 use crdt_transport::{decode, encode, Message};
 
 // ── Room state ────────────────────────────────────────────────
@@ -21,6 +22,8 @@ use crdt_transport::{decode, encode, Message};
 struct Room {
     scene: Scene,
     tx: broadcast::Sender<Vec<u8>>,
+    /// Per-client HLC state keyed by replica ID.
+    client_clocks: HashMap<u64, HLC>,
 }
 
 impl Room {
@@ -29,11 +32,15 @@ impl Room {
         Self {
             scene: Scene::new(),
             tx,
+            client_clocks: HashMap::new(),
         }
     }
 }
 
 // ── App state ─────────────────────────────────────────────────
+
+/// Global counter for assigning unique replica IDs to connecting clients.
+static NEXT_REPLICA_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 struct AppState {
@@ -82,10 +89,21 @@ async fn ws_upgrade(
     };
     drop(rooms);
 
-    ws.on_upgrade(move |socket| handle_ws(socket, room))
+    // Assign a unique replica ID for this connection
+    let replica_id = NEXT_REPLICA_ID.fetch_add(1, AtomicOrdering::Relaxed);
+
+    ws.on_upgrade(move |socket| handle_ws(socket, room, replica_id))
 }
 
-async fn handle_ws(mut socket: WebSocket, room: Arc<RwLock<Room>>) {
+async fn handle_ws(mut socket: WebSocket, room: Arc<RwLock<Room>>, replica_id: u64) {
+    // Register client clock in room
+    {
+        let mut room_guard = room.write().await;
+        room_guard
+            .client_clocks
+            .insert(replica_id, HLC::new(replica_id));
+    }
+
     let mut rx = {
         let room_guard = room.read().await;
         room_guard.tx.subscribe()
@@ -100,25 +118,39 @@ async fn handle_ws(mut socket: WebSocket, room: Arc<RwLock<Room>>) {
                     Some(Ok(ws::Message::Binary(data))) => {
                         match decode(&data) {
                             Ok(Message::SyncRequest { .. }) => {
-                                // Respond with empty ops for now (full sync not yet implemented)
-                                let resp = Message::SyncResponse { ops: vec![] };
-                                if let Ok(bytes) = encode(&resp) {
-                                    let _ = socket.send(ws::Message::Binary(bytes.into())).await;
+                                let room_guard = room.read().await;
+                                let ops = scene_to_ops(&room_guard.scene);
+                                let resp = Message::SyncResponse { ops };
+                                match encode(&resp) {
+                                    Ok(bytes) => {
+                                        if let Err(e) = socket.send(ws::Message::Binary(bytes.into())).await {
+                                            warn!("failed to send sync response: {}", e);
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        error!("failed to encode sync response: {}", e);
+                                    }
                                 }
                             }
                             Ok(Message::OpBroadcast { ref op, sender }) => {
-                                // Apply operation to room state
                                 let mut room_guard = room.write().await;
                                 apply_operation(&mut room_guard.scene, op, sender);
-                                // Broadcast to all peers
-                                let _ = room_guard.tx.send(data.to_vec());
+                                // Update client clock if present
+                                if let Some(clock) = room_guard.client_clocks.get_mut(&sender) {
+                                    clock.tick();
+                                }
+                                if let Err(e) = room_guard.tx.send(data.to_vec()) {
+                                    warn!("failed to broadcast operation: {}", e);
+                                }
                             }
                             Ok(Message::Presence { .. }) => {
                                 let room_guard = room.read().await;
-                                let _ = room_guard.tx.send(data.to_vec());
+                                if let Err(e) = room_guard.tx.send(data.to_vec()) {
+                                    warn!("failed to broadcast presence: {}", e);
+                                }
                             }
                             Ok(Message::SyncResponse { .. }) => {
-                                // Clients shouldn't send this
                                 warn!("received unexpected SyncResponse from client");
                             }
                             Err(e) => {
@@ -134,7 +166,8 @@ async fn handle_ws(mut socket: WebSocket, room: Arc<RwLock<Room>>) {
             msg = rx.recv() => {
                 match msg {
                     Ok(data) => {
-                        if socket.send(ws::Message::Binary(data.into())).await.is_err() {
+                        if let Err(e) = socket.send(ws::Message::Binary(data.into())).await {
+                            warn!("failed to send to client, disconnecting: {}", e);
                             break;
                         }
                     }
@@ -146,15 +179,111 @@ async fn handle_ws(mut socket: WebSocket, room: Arc<RwLock<Room>>) {
             }
         }
     }
+
+    // Clean up client clock on disconnect
+    let mut room_guard = room.write().await;
+    room_guard.client_clocks.remove(&replica_id);
 }
 
-fn apply_operation(scene: &mut Scene, op: &crdt_core::Operation, _sender: u64) {
+/// Convert the current scene state into a list of operations that reconstruct it.
+/// Used for full-state sync when a new client joins.
+fn scene_to_ops(scene: &Scene) -> Vec<Operation> {
+    let mut ops = Vec::new();
+    for (entity_id, entity) in scene.iter() {
+        // Emit an AddEntity for each visible entity
+        ops.push(Operation::AddEntity {
+            entity_id: *entity_id,
+            components: crdt_core::EntityComponents {
+                name: Some(entity.meta.name.get().clone()),
+                x: Some(*entity.transform.x.get()),
+                y: Some(*entity.transform.y.get()),
+                shape: Some(entity.visual.shape.get().clone()),
+                color: Some(entity.visual.color.get().clone()),
+            },
+        });
+
+        // Emit UpdateComponent ops for all fields to preserve full state
+        let ts = *entity.transform.x.timestamp();
+        let emit = |comp: ComponentUpdate, timestamp: HLC| Operation::UpdateComponent {
+            entity_id: *entity_id,
+            component: comp,
+            timestamp,
+        };
+        ops.push(emit(
+            ComponentUpdate::Rotation(*entity.transform.rotation.get()),
+            *entity.transform.rotation.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::ScaleX(*entity.transform.scale_x.get()),
+            *entity.transform.scale_x.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::ScaleY(*entity.transform.scale_y.get()),
+            *entity.transform.scale_y.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::TransformX(*entity.transform.x.get()),
+            ts,
+        ));
+        ops.push(emit(
+            ComponentUpdate::TransformY(*entity.transform.y.get()),
+            *entity.transform.y.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::Mass(*entity.physics.mass.get()),
+            *entity.physics.mass.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::Restitution(*entity.physics.restitution.get()),
+            *entity.physics.restitution.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::VelocityX(*entity.physics.velocity_x.get()),
+            *entity.physics.velocity_x.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::VelocityY(*entity.physics.velocity_y.get()),
+            *entity.physics.velocity_y.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::IsStatic(*entity.physics.is_static.get()),
+            *entity.physics.is_static.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::Shape(entity.visual.shape.get().clone()),
+            *entity.visual.shape.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::Color(entity.visual.color.get().clone()),
+            *entity.visual.color.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::Width(*entity.visual.width.get()),
+            *entity.visual.width.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::Height(*entity.visual.height.get()),
+            *entity.visual.height.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::Radius(*entity.visual.radius.get()),
+            *entity.visual.radius.timestamp(),
+        ));
+        ops.push(emit(
+            ComponentUpdate::Name(entity.meta.name.get().clone()),
+            *entity.meta.name.timestamp(),
+        ));
+    }
+    ops
+}
+
+fn apply_operation(scene: &mut Scene, op: &Operation, sender: u64) {
     match op {
-        crdt_core::Operation::AddEntity {
+        Operation::AddEntity {
             entity_id,
             components,
         } => {
-            let clock = HLC::new(0);
+            let clock = HLC::new(sender);
             let mut entity = Entity::new(components.name.clone().unwrap_or_default(), clock);
             if let Some(x) = components.x {
                 entity.transform.x.set(x, clock);
@@ -162,19 +291,24 @@ fn apply_operation(scene: &mut Scene, op: &crdt_core::Operation, _sender: u64) {
             if let Some(y) = components.y {
                 entity.transform.y.set(y, clock);
             }
+            if let Some(ref shape) = components.shape {
+                entity.visual.shape.set(shape.clone(), clock);
+            }
+            if let Some(ref color) = components.color {
+                entity.visual.color.set(color.clone(), clock);
+            }
             scene.insert(*entity_id, entity, clock);
         }
-        crdt_core::Operation::RemoveEntity { entity_id } => {
-            let clock = HLC::new(0);
+        Operation::RemoveEntity { entity_id } => {
+            let clock = HLC::new(sender);
             scene.remove(entity_id, clock);
         }
-        crdt_core::Operation::UpdateComponent {
+        Operation::UpdateComponent {
             entity_id,
             component,
             timestamp,
         } => {
             if let Some(entity) = scene.get_mut(entity_id) {
-                use crdt_core::ComponentUpdate;
                 match component {
                     ComponentUpdate::TransformX(v) => entity.transform.x.set(*v, *timestamp),
                     ComponentUpdate::TransformY(v) => entity.transform.y.set(*v, *timestamp),
@@ -234,6 +368,10 @@ async fn main() {
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     info!("Starting CRDT server on {}", addr);
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("failed to bind server address");
+    axum::serve(listener, app)
+        .await
+        .expect("server terminated unexpectedly");
 }

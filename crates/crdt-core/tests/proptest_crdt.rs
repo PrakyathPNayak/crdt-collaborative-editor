@@ -103,6 +103,13 @@ fn arb_ormap() -> impl Strategy<Value = ORMap<u8, MergeI64>> {
     })
 }
 
+/// Helper to extract visible entries as a sorted vec for comparison.
+fn visible_entries(map: &ORMap<u8, MergeI64>) -> Vec<(u8, MergeI64)> {
+    let mut entries: Vec<_> = map.iter().map(|(k, v)| (*k, v.clone())).collect();
+    entries.sort_by_key(|(k, _)| *k);
+    entries
+}
+
 proptest! {
     #[test]
     fn ormap_merge_commutative(a in arb_ormap(), b in arb_ormap()) {
@@ -121,5 +128,25 @@ proptest! {
         let mut merged = a.clone();
         merged.merge(&orig);
         prop_assert_eq!(merged, orig);
+    }
+
+    #[test]
+    fn ormap_merge_associative(
+        a in arb_ormap(),
+        b in arb_ormap(),
+        c in arb_ormap(),
+    ) {
+        // (a merge b) merge c
+        let mut ab_c = a.clone();
+        ab_c.merge(&b);
+        ab_c.merge(&c);
+
+        // a merge (b merge c)
+        let mut bc = b.clone();
+        bc.merge(&c);
+        let mut a_bc = a.clone();
+        a_bc.merge(&bc);
+
+        prop_assert_eq!(visible_entries(&ab_c), visible_entries(&a_bc));
     }
 }
