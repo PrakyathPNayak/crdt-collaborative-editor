@@ -1,0 +1,17 @@
+[package]
+name = "crdt-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+crdt-core = { path = "../crdt-core" }
+crdt-transport = { path = "../crdt-transport" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors"] }
