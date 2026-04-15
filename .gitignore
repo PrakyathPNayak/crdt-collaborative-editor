@@ -1,0 +1,36 @@
+# === Prompt file (not committed) ===
+prompt.md
+
+# === OS junk ===
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+
+# === IDE/Editor ===
+.vscode/
+.idea/
+*.iml
+
+# === Rust ===
+target/
+**/*.rs.bk
+
+# === Node.js / TypeScript ===
+node_modules/
+.next/
+out/
+dist/
+.env
+.env.local
+.env*.local
+
+# === Build artifacts ===
+*.wasm
+pkg/
+
+# === Logs and data ===
+*.log
+logs/
