@@ -13,8 +13,9 @@ lost. A persistence layer (e.g., writing scene snapshots to disk or a database)
 is needed for production use.
 
 ### Authentication
-The current authentication uses a simple shared secret. This is suitable for
-development only. Production deployments should use JWT or OAuth.
+`POST /rooms` optionally enforces `CRDT_AUTH_SECRET`, and `GET /rooms/:id/ws`
+validates a random per-room capability token. This is suitable for development
+only; production deployments should use JWT or OAuth.
 
 ### No Rate Limiting
 The WebSocket server does not enforce rate limits on incoming messages. A

@@ -1,6 +1,6 @@
 # CRDT Collaborative Editor
 
-[![CI](https://github.com/crdt-editor/crdt-collaborative-editor/actions/workflows/ci.yml/badge.svg)](https://github.com/crdt-editor/crdt-collaborative-editor/actions/workflows/ci.yml)
+[![CI](https://github.com/PrakyathPNayak/crdt-collaborative-editor/actions/workflows/ci.yml/badge.svg)](https://github.com/PrakyathPNayak/crdt-collaborative-editor/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A real-time collaborative scene editor built on Conflict-Free Replicated Data Types (CRDTs).
@@ -93,8 +93,16 @@ All data structures satisfy **Strong Eventual Consistency (SEC)**:
 ### crdt-server
 
 - `GET /health` — Health check
-- `POST /rooms` — Create a collaboration room
-- `GET /rooms/:id/ws` — WebSocket upgrade for real-time collaboration
+- `POST /rooms` — Create a collaboration room and return a fresh random per-room `token` (when `CRDT_AUTH_SECRET` is configured, requires `Authorization: Bearer <secret>` or `x-auth-secret: <secret>`)
+- `GET /rooms/:id/ws` — WebSocket upgrade for real-time collaboration (requires the room token via `?token=<token>`, `Authorization: Bearer <token>`, or `x-room-token: <token>`; returns `404` if the room does not exist, `401` if missing, `403` if invalid)
+
+#### Auth & Sync Behavior
+
+- Per-room tokens are generated independently using cryptographic randomness (`Uuid::new_v4()`), never exposing `CRDT_AUTH_SECRET`. Token and secret checks use constant-time comparison.
+- The server ignores client-supplied `sender` / `replica_id` values on `OpBroadcast` and `Presence` messages, overwriting them with the server-assigned `replica_id`, and does not echo broadcast messages back to the originating client.
+- `Operation::AddEntity` and `Operation::RemoveEntity` carry an explicit optional `HLC` timestamp (`#[serde(default)]` for JSON backward compatibility) so the server and peers converge on identical timestamps; if a legacy client omits it, the server assigns a clock from that client's tracked `HLC` before broadcasting.
+- `SyncResponse` (generated from room state on `SyncRequest`) preserves each entity's `add_clock` and every component field's original `HLC` timestamp so older timestamps are never clobbered.
+- Rooms are automatically removed from memory when the last connected client disconnects.
 
 ## Performance Characteristics
 
@@ -108,7 +116,7 @@ All data structures satisfy **Strong Eventual Consistency (SEC)**:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CRDT_SERVER_PORT` | `8080` | Server listen port |
-| `CRDT_AUTH_SECRET` | `dev-secret` | Shared secret for token generation |
+| `CRDT_AUTH_SECRET` | *(unset)* | Optional shared secret required on `POST /rooms` (`Authorization: Bearer` or `x-auth-secret`). When unset, room creation is open for local development. |
 
 ## Documentation
 

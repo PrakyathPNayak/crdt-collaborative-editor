@@ -56,7 +56,6 @@ impl PartialEq for Transform {
             && self.scale_y == other.scale_y
     }
 }
-impl Eq for Transform {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Physics {
@@ -98,7 +97,6 @@ impl PartialEq for Physics {
             && self.is_static == other.is_static
     }
 }
-impl Eq for Physics {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Visual {
@@ -140,7 +138,6 @@ impl PartialEq for Visual {
             && self.radius == other.radius
     }
 }
-impl Eq for Visual {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meta {
@@ -207,7 +204,6 @@ impl PartialEq for Entity {
             && self.meta == other.meta
     }
 }
-impl Eq for Entity {}
 
 // ── Default EntityComponents (used in operations) ──────────────
 

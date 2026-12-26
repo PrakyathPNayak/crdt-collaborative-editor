@@ -26,9 +26,14 @@ operations is considered a critical security issue.
 
 ### Server Authentication
 
-The current authentication mechanism uses a shared secret for token generation.
-This is intended for development only. Production deployments should use proper
-authentication (JWT, OAuth, etc.).
+When `CRDT_AUTH_SECRET` is configured, `POST /rooms` requires that shared
+secret (via `Authorization: Bearer` or `x-auth-secret`) using constant-time
+comparison. Each created room receives an independent random capability token
+that is required to connect to `GET /rooms/:id/ws` (via `?token=`,
+`Authorization: Bearer`, or `x-room-token`). `CRDT_AUTH_SECRET` is never
+returned in room responses. This is suitable for development or simple shared
+deployments; production deployments should use proper authentication (JWT,
+OAuth, etc.).
 
 ### WebSocket Security
 

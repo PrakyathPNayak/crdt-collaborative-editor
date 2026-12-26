@@ -62,14 +62,30 @@ mod tests {
     #[test]
     fn test_roundtrip_op_broadcast() {
         let entity_id = uuid::Uuid::new_v4();
+        let ts = crdt_core::HLC::with_time(42, 100);
         let msg = Message::OpBroadcast {
-            op: Operation::RemoveEntity { entity_id },
+            op: Operation::RemoveEntity {
+                entity_id,
+                timestamp: Some(ts),
+            },
             sender: 42,
         };
         let bytes = encode(&msg).unwrap();
         let decoded = decode(&bytes).unwrap();
         match decoded {
-            Message::OpBroadcast { sender, .. } => assert_eq!(sender, 42),
+            Message::OpBroadcast { op, sender } => {
+                assert_eq!(sender, 42);
+                match op {
+                    Operation::RemoveEntity {
+                        entity_id: id,
+                        timestamp,
+                    } => {
+                        assert_eq!(id, entity_id);
+                        assert_eq!(timestamp, Some(ts));
+                    }
+                    _ => panic!("wrong op variant"),
+                }
+            }
             _ => panic!("wrong variant"),
         }
     }

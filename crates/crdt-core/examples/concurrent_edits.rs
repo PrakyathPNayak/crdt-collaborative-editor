@@ -74,16 +74,23 @@ fn main() {
     let rm_clock = HLC::with_time(1, 100);
     r1.remove(&"item".to_string(), rm_clock);
 
-    // R2 concurrently updates the item (higher replica ID wins tiebreak)
+    // R2 concurrently re-adds/updates the item (higher replica ID wins tiebreak)
     let add_clock = HLC::with_time(2, 100);
-    r2.get_mut(&"item".to_string()).unwrap().set(99, add_clock);
+    r2.insert(
+        "item".to_string(),
+        LWWRegister::new(99, add_clock),
+        add_clock,
+    );
 
     println!("R1 has 'item': {}", r1.contains_key(&"item".to_string()));
     println!("R2 has 'item': {}", r2.contains_key(&"item".to_string()));
 
     r1.merge(&r2);
+    assert!(r1.contains_key(&"item".to_string()));
+    assert_eq!(*r1.get(&"item".to_string()).unwrap().get(), 99);
     println!(
-        "After merge, R1 has 'item': {} (add wins!)",
-        r1.contains_key(&"item".to_string())
+        "After merge, R1 has 'item': {} (value = {}, add wins!)",
+        r1.contains_key(&"item".to_string()),
+        r1.get(&"item".to_string()).unwrap().get()
     );
 }

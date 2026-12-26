@@ -62,6 +62,22 @@ impl HLC {
         }
     }
 
+    /// Advance `counter` without overflow, rolling into `wall_time` if needed.
+    /// Saturates at `(u64::MAX, u32::MAX)` instead of wrapping or regressing.
+    fn advance_counter(&mut self) {
+        match self.counter.checked_add(1) {
+            Some(next) => self.counter = next,
+            None => {
+                if let Some(next_wall) = self.wall_time.checked_add(1) {
+                    self.wall_time = next_wall;
+                    self.counter = 0;
+                } else {
+                    self.counter = u32::MAX;
+                }
+            }
+        }
+    }
+
     /// Advance the local clock by incrementing the counter.
     pub fn tick(&mut self) {
         let now = now_millis();
@@ -70,7 +86,7 @@ impl HLC {
             self.wall_time = now;
             self.counter = 0;
         } else {
-            self.counter += 1;
+            self.advance_counter();
         }
     }
 
@@ -82,13 +98,15 @@ impl HLC {
             self.wall_time = now;
             self.counter = 0;
         } else if self.wall_time == remote.wall_time {
-            self.counter = self.counter.max(remote.counter) + 1;
+            self.counter = self.counter.max(remote.counter);
+            self.advance_counter();
         } else if remote.wall_time > self.wall_time {
             self.wall_time = remote.wall_time;
-            self.counter = remote.counter + 1;
+            self.counter = remote.counter;
+            self.advance_counter();
         } else {
             // self.wall_time > remote.wall_time
-            self.counter += 1;
+            self.advance_counter();
         }
     }
 }
@@ -249,5 +267,60 @@ mod tests {
             replica_id: 1,
         };
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_hlc_tick_counter_overflow_carries_wall_time() {
+        let mut hlc = HLC {
+            wall_time: u64::MAX - 10,
+            counter: u32::MAX,
+            replica_id: 1,
+        };
+        hlc.tick();
+        assert_eq!(hlc.wall_time, u64::MAX - 9);
+        assert_eq!(hlc.counter, 0);
+    }
+
+    #[test]
+    fn test_hlc_tick_saturates_at_max() {
+        let mut hlc = HLC {
+            wall_time: u64::MAX,
+            counter: u32::MAX,
+            replica_id: 1,
+        };
+        hlc.tick();
+        assert_eq!(hlc.wall_time, u64::MAX);
+        assert_eq!(hlc.counter, u32::MAX);
+    }
+
+    #[test]
+    fn test_hlc_update_counter_overflow_does_not_panic() {
+        let mut local = HLC {
+            wall_time: u64::MAX - 10,
+            counter: u32::MAX,
+            replica_id: 1,
+        };
+        let remote = HLC {
+            wall_time: u64::MAX - 5,
+            counter: u32::MAX,
+            replica_id: 2,
+        };
+        local.update(&remote);
+        assert_eq!(local.wall_time, u64::MAX - 4);
+        assert_eq!(local.counter, 0);
+
+        let mut at_max = HLC {
+            wall_time: u64::MAX,
+            counter: u32::MAX,
+            replica_id: 1,
+        };
+        let remote_max = HLC {
+            wall_time: u64::MAX,
+            counter: u32::MAX,
+            replica_id: 2,
+        };
+        at_max.update(&remote_max);
+        assert_eq!(at_max.wall_time, u64::MAX);
+        assert_eq!(at_max.counter, u32::MAX);
     }
 }

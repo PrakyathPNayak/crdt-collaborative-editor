@@ -63,13 +63,14 @@ where
             Some(entry) => {
                 if clock > entry.add_clock {
                     let was_removed = entry.removed;
-                    entry.value = value;
                     entry.add_clock = clock;
-                    if entry.removed {
+                    let will_be_removed = entry.remove_clock.is_some_and(|rm| rm > clock);
+                    if !will_be_removed {
+                        entry.value = value;
                         entry.removed = false;
-                    }
-                    if was_removed && !entry.removed {
-                        self.visible_count += 1;
+                        if was_removed {
+                            self.visible_count += 1;
+                        }
                     }
                 }
             }
@@ -91,12 +92,18 @@ where
     /// Remove a key if the clock is newer than the entry's add clock.
     pub fn remove(&mut self, key: &K, clock: HLC) {
         if let Some(entry) = self.entries.get_mut(key) {
-            if clock > entry.add_clock && !entry.removed {
-                entry.removed = true;
-                entry.remove_clock = Some(clock);
-                self.visible_count -= 1;
-            } else if clock > entry.add_clock {
-                entry.remove_clock = Some(clock);
+            if clock > entry.add_clock {
+                let is_newer = match entry.remove_clock {
+                    None => true,
+                    Some(rm) => clock > rm,
+                };
+                if is_newer {
+                    entry.remove_clock = Some(clock);
+                }
+                if !entry.removed {
+                    entry.removed = true;
+                    self.visible_count -= 1;
+                }
             }
         }
     }
@@ -120,6 +127,14 @@ where
             .iter()
             .filter(|(_, e)| !e.removed)
             .map(|(k, e)| (k, &e.value))
+    }
+
+    /// Returns an iterator over visible (key, value, add_clock) tuples.
+    pub fn iter_with_clocks(&self) -> impl Iterator<Item = (&K, &V, HLC)> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| !e.removed)
+            .map(|(k, e)| (k, &e.value, e.add_clock))
     }
 
     /// Returns the number of visible (non-removed) entries. O(1).
@@ -162,9 +177,24 @@ where
                     };
                     let will_be_removed = max_remove.is_some_and(|rm| rm > max_add);
 
-                    // Only merge values if entry will be visible after merge
+                    // Only merge/update values if entry will be visible after merge.
+                    // Values whose add_clock was dominated by max_remove belong to
+                    // a removed generation and must not contaminate a re-added entry.
                     if !will_be_removed {
-                        self_entry.value.merge(&other_entry.value);
+                        let self_dominated = max_remove.is_some_and(|rm| rm > self_entry.add_clock);
+                        let other_dominated =
+                            max_remove.is_some_and(|rm| rm > other_entry.add_clock);
+                        match (self_dominated, other_dominated) {
+                            (true, false) => {
+                                self_entry.value = other_entry.value.clone();
+                            }
+                            (false, true) => {
+                                // Keep self_entry.value; other's value is stale.
+                            }
+                            _ => {
+                                self_entry.value.merge(&other_entry.value);
+                            }
+                        }
                     }
 
                     self_entry.add_clock = max_add;
@@ -496,5 +526,79 @@ mod tests {
         a.merge(&b);
         // TestVal merge keeps max, and add_clock from replica 2 is higher
         assert_eq!(a.get(&"k"), Some(&TestVal(20)));
+    }
+
+    #[test]
+    fn test_out_of_order_insert_respects_remove_clock() {
+        let mut map = ORMap::new();
+        map.insert("k", TestVal(1), make_hlc(10, 0, 1));
+        map.remove(&"k", make_hlc(30, 0, 1));
+
+        // Out-of-order insert between add_clock (10) and remove_clock (30) must stay removed.
+        map.insert("k", TestVal(2), make_hlc(20, 0, 2));
+        assert_eq!(map.get(&"k"), None);
+        assert_eq!(map.len(), 0);
+        assert!(!map.contains_key(&"k"));
+
+        // Concurrent insert at equal clock with higher replica_id beats remove (add-wins).
+        map.insert("k", TestVal(3), make_hlc(30, 0, 2));
+        assert_eq!(map.get(&"k"), Some(&TestVal(3)));
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn test_out_of_order_remove_does_not_regress_remove_clock() {
+        let mut map = ORMap::new();
+        map.insert("k", TestVal(1), make_hlc(10, 0, 1));
+        map.remove(&"k", make_hlc(30, 0, 1));
+        // Older remove arrives out of order; remove_clock must remain at 30.
+        map.remove(&"k", make_hlc(20, 0, 2));
+
+        // Insert at 25 is still older than remove_clock 30.
+        map.insert("k", TestVal(2), make_hlc(25, 0, 1));
+        assert_eq!(map.get(&"k"), None);
+        assert_eq!(map.len(), 0);
+    }
+
+    #[test]
+    fn test_merge_tombstoned_self_does_not_contaminate_readded_other() {
+        let mut self_map = ORMap::new();
+        self_map.insert("k", TestVal(999), make_hlc(10, 0, 1));
+        self_map.remove(&"k", make_hlc(20, 0, 1));
+
+        let mut other_map = ORMap::new();
+        other_map.insert("k", TestVal(5), make_hlc(30, 0, 2));
+
+        self_map.merge(&other_map);
+        assert_eq!(self_map.get(&"k"), Some(&TestVal(5)));
+        assert_eq!(self_map.len(), 1);
+    }
+
+    #[test]
+    fn test_merge_stale_live_entry_does_not_contaminate_readded_entry() {
+        // A has the old live value (add=10).
+        let mut a = ORMap::new();
+        a.insert("k", TestVal(999), make_hlc(10, 0, 1));
+
+        // B removed it (rm=20).
+        let mut b = a.clone();
+        b.remove(&"k", make_hlc(20, 0, 1));
+
+        // C re-added it with a smaller value (add=30).
+        let mut c = ORMap::new();
+        c.insert("k", TestVal(5), make_hlc(30, 0, 2));
+
+        let mut ab_c = a.clone();
+        ab_c.merge(&b);
+        ab_c.merge(&c);
+
+        let mut bc = b.clone();
+        bc.merge(&c);
+        let mut a_bc = a.clone();
+        a_bc.merge(&bc);
+
+        assert_eq!(ab_c.get(&"k"), Some(&TestVal(5)));
+        assert_eq!(a_bc.get(&"k"), Some(&TestVal(5)));
+        assert_eq!(ab_c, a_bc);
     }
 }
